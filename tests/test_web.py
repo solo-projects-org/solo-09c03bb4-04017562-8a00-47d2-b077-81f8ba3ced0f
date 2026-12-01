@@ -178,6 +178,57 @@ def test_bad_table_no_rejected(client):
     assert "提交失败" in rv.data.decode()
 
 
+def test_month_end_double_zero_reupload_keeps_group_downloadable(client):
+    # 月末关账场景：两组原本分别可下载，换报带入同月同科目双零记录后连成一组，
+    # 总览与下载不得报错；双零不限制单位，整组仍唯一可下载。
+    upload(client, "T01", "会计月,科目,原金额\n2026-01,现金,5000\n")
+    upload(client, "T02", "会计月,科目,原金额\n2026-01,现金,5\n")
+    upload(client, "T03", "会计月,科目,原金额\n2026-01,存货,8000\n")
+    upload(client, "T04", "会计月,科目,原金额\n2026-01,存货,8\n")
+    assert client.get("/download/T01").status_code == 200
+    assert client.get("/download/T04").status_code == 200
+
+    # 换报：T02/T03 都新增 2026-12 结转 0 -> 双零把两组合成一组
+    upload(client, "T02", "会计月,科目,原金额\n2026-01,现金,5\n2026-12,结转,0\n")
+    upload(client, "T03", "会计月,科目,原金额\n2026-01,存货,8000\n2026-12,结转,0\n")
+    rv = client.get("/")
+    assert rv.status_code == 200           # 总览不再报错
+    html = rv.data.decode()
+    assert "单位唯一" in html
+    for t in ("T01", "T02", "T03", "T04"):  # 整组各表照常下载
+        assert client.get(f"/download/{t}").status_code == 200
+    body = client.get("/download/T03").data.decode("utf-8-sig")
+    assert "2026-01,存货,8000,元,8000" in body
+    assert "2026-12,结转,0,元,0" in body   # 零值行照常导出
+
+
+def test_double_zero_merge_with_unverified_table_shows_combo_count(client):
+    # 可唯一子组 + 未核实独立表经双零连成一组 => 多解，显示准确组合数 3
+    upload(client, "T01", "会计月,科目,原金额\n2026-01,现金,5000\n")
+    upload(client, "T02", "会计月,科目,原金额\n2026-01,现金,5\n2026-12,结转,0\n")
+    upload(client, "T09", "会计月,科目,原金额\n2026-01,研发,33.6\n2026-12,结转,0\n")
+    rv = client.get("/")
+    assert rv.status_code == 200
+    html = rv.data.decode()
+    assert "可行组合数：3" in html           # 准确的组合数，未展开
+    assert "多解" in html
+    assert client.get("/download/T01").status_code == 302  # 整组暂不供数
+    assert client.get("/download/T09").status_code == 302
+
+    # 核实 T09 后整组唯一，恢复下载
+    client.post("/verify", data={"table_no": "T09", "action": "set",
+                                 "unit": "千元"}, follow_redirects=True)
+    assert client.get("/download/T01").status_code == 200
+    rv = client.get("/download/T09")
+    assert rv.status_code == 200
+    assert "2026-12,结转,0,千元,0" in rv.data.decode("utf-8-sig")
+
+    # 撤销核实 -> 判定即时更新，下载再次被拦
+    client.post("/verify", data={"table_no": "T09", "action": "revoke"},
+                follow_redirects=True)
+    assert client.get("/download/T01").status_code == 302
+
+
 def test_missing_header_rejected(client):
     rv = upload(client, "T01", "月份,科目,金额\n2026-01,x,1\n")
     assert "缺少表头列" in rv.data.decode()

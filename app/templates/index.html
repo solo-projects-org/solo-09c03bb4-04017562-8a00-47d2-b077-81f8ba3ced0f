@@ -49,8 +49,8 @@
   <div class="basis {% if g.status == 'conflict' %}bad{% elif g.status == 'undetermined' %}wait{% endif %}">
     <strong>判定依据：</strong>
     <ul>{% for line in g.basis %}<li>{{ line }}</li>{% endfor %}</ul>
-    {% if g.feasible %}
-      <div class="muted">可行组合数：{{ g.feasible|length }}</div>
+    {% if g.status == 'undetermined' and g.combo_count %}
+      <div class="muted">可行组合数：{{ g.combo_count }}（按约束子组分别统计，未逐个展开）</div>
     {% endif %}
   </div>
   {% endfor %}

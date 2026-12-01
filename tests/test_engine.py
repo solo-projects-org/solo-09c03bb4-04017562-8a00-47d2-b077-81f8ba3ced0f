@@ -37,7 +37,7 @@ def test_isolated_table_is_undetermined_without_verification():
     res = evaluate(rows, {})
     g = res.groups[0]
     assert g.status == "undetermined"
-    assert len(g.feasible) == 3
+    assert g.combo_count == 3
     assert "T09" not in res.table_units
 
 
@@ -70,7 +70,7 @@ def test_two_table_equal_amounts_allow_three_solutions():
     res = evaluate(rows, {})
     g = res.groups[0]
     assert g.status == "undetermined"
-    assert len(g.feasible) == 3
+    assert g.combo_count == 3
     # 补录一个核实单位后应唯一
     res2 = evaluate(rows, {"A": "千元"})
     assert res2.groups[0].status == "determined"
@@ -181,6 +181,108 @@ def test_negative_amounts_equivalent():
     res = evaluate(rows, {"A": "元"})
     assert res.groups[0].status == "determined"
     assert res.table_units["B"] == "千元"
+
+
+def test_double_zero_merges_groups_but_each_side_stays_determined():
+    # 月末关账场景：两个本可唯一判定的组被一条双零记录连成一组。
+    # 双零只连组、不限制单位，两侧各自唯一 => 整组仍唯一可下载。
+    rows = [
+        row("T01", "2026-01", "现金", 5000), row("T02", "2026-01", "现金", 5),
+        row("T03", "2026-01", "存货", 8000), row("T04", "2026-01", "存货", 8),
+        row("T02", "2026-12", "结转", 0),    row("T03", "2026-12", "结转", 0),
+    ]
+    res = evaluate(rows, {})
+    assert len(res.groups) == 1            # 同月同科目（含双零）仍连成一组
+    g = res.groups[0]
+    assert g.status == "determined"
+    assert g.units == {"T01": "元", "T02": "千元", "T03": "元", "T04": "千元"}
+    assert g.combo_count == 1
+    assert len(g.components) == 2          # 两个约束子组
+    assert all(res.table_status[t] == "determined" for t in g.tables)
+    assert any("双零不传递单位" in b for b in g.basis)
+
+
+def test_double_zero_link_multiplies_combinations_without_expansion():
+    # 三张独立表被双零记录连成一条链：3×3×3 = 27 种组合，只计数不展开
+    rows = [row(t, "2026-01", f"自有科目{t}", 100) for t in "ABC"]
+    rows += [row("A", "2026-12", "结转", 0), row("B", "2026-12", "结转", 0),
+             row("B", "2026-11", "结转", 0), row("C", "2026-11", "结转", 0)]
+    res = evaluate(rows, {})
+    assert len(res.groups) == 1
+    g = res.groups[0]
+    assert g.status == "undetermined"
+    assert g.combo_count == 27
+    assert len(g.components) == 3
+    assert all(len(c.options) == 3 for c in g.components)
+    assert any("27" in b for b in g.basis)
+    # 逐张核实：27 -> 9 -> 3 -> 唯一
+    assert evaluate(rows, {"A": "元"}).groups[0].combo_count == 9
+    assert evaluate(rows, {"A": "元", "B": "千元"}).groups[0].combo_count == 3
+    res4 = evaluate(rows, {"A": "元", "B": "千元", "C": "万元"})
+    assert res4.groups[0].status == "determined"
+    assert res4.table_units == {"A": "元", "B": "千元", "C": "万元"}
+
+
+def test_many_tables_linked_only_by_double_zero_stays_linear():
+    # 30 张表只靠双零相连：组合数 3**30 精确给出，计算与展示都不展开
+    n = 30
+    rows = []
+    for i in range(n):
+        rows.append(row(f"T{i:02d}", "2026-01", f"科目{i}", 7))  # 各自独立科目
+        rows.append(row(f"T{i:02d}", "2026-12", "结转", 0))      # 共同双零科目
+    res = evaluate(rows, {})
+    assert len(res.groups) == 1
+    g = res.groups[0]
+    assert len(g.tables) == n
+    assert g.status == "undetermined"
+    assert g.combo_count == 3 ** n           # 精确计数（205891132094649）
+    assert len(g.components) == n
+    assert all(len(c.options) == 3 for c in g.components)
+    # 展示行数随表数线性增长，而不是随组合数爆炸
+    assert len(g.basis) < 4 * n
+
+
+def test_determined_subgroup_plus_unverified_singleton_blocks_group():
+    # 可唯一子组 + 未核实独立表经双零相连 => 整组 3 解暂不供数；核实后放行
+    rows = [
+        row("A", "2026-01", "x", 5000), row("B", "2026-01", "x", 5),
+        row("S", "2026-01", "s", 42),
+        row("B", "2026-12", "结转", 0), row("S", "2026-12", "结转", 0),
+    ]
+    res = evaluate(rows, {})
+    g = res.groups[0]
+    assert g.status == "undetermined"
+    assert g.combo_count == 3
+    assert "A" not in res.table_units
+    res2 = evaluate(rows, {"S": "万元"})
+    assert res2.groups[0].status == "determined"
+    assert res2.table_units == {"A": "元", "B": "千元", "S": "万元"}
+
+
+def test_double_zero_linked_conflict_stops_whole_group():
+    # 子组1 可唯一；子组2 零/非零硬冲突；双零相连 => 整组停供
+    rows = [
+        row("A", "2026-01", "x", 5000), row("B", "2026-01", "x", 5),
+        row("C", "2026-01", "y", 100),  row("D", "2026-01", "y", 0),
+        row("B", "2026-12", "结转", 0), row("C", "2026-12", "结转", 0),
+    ]
+    res = evaluate(rows, {})
+    assert len(res.groups) == 1
+    g = res.groups[0]
+    assert g.status == "conflict"
+    assert all(res.table_status[t] == "conflict" for t in "ABCD")
+    assert any("一边为零" in b for b in g.basis)
+
+
+def test_verified_units_mutually_incompatible_is_conflict():
+    # A/B 金额相等（单位比 1），核实 A=元、B=千元 => 同一子组内互相矛盾
+    rows = [row("A", "2026-01", "x", 100),
+            row("B", "2026-01", "x", 100)]
+    res = evaluate(rows, {"A": "元", "B": "千元"})
+    g = res.groups[0]
+    assert g.status == "conflict"
+    assert g.combo_count == 0
+    assert any("互相矛盾" in b for b in g.basis)
 
 
 if __name__ == "__main__":
